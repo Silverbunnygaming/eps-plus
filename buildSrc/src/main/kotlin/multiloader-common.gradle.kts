@@ -83,38 +83,17 @@ repositories {
         filter { includeGroup("maven.modrinth") }
     }
 }
-    exclusiveContent {
-        forRepository {
-            maven {
-                name = "Sponge"
-                url = uri("https://repo.spongepowered.org/repository/maven-public")
-            }
-        }
-        filter { includeGroupAndSubgroups("org.spongepowered") }
-    }
-    exclusiveContent {
-        forRepository {
-            maven {
-                name = "Modrinth"
-                url = uri("https://api.modrinth.com/maven")
-            }
-        }
-        filter { includeGroup("maven.modrinth") }
-    }
-}
 
 val licenseFileName = "LICENSE_${modName}"
 
 tasks.named<Jar>("sourcesJar") {
     from(rootProject.file("LICENSE")) {
-        // Avoid lambda-based rename to keep configuration cache serialization stable.
         rename("LICENSE", licenseFileName)
     }
 }
 
 tasks.named<Jar>("jar") {
     from(rootProject.file("LICENSE")) {
-        // Avoid lambda-based rename to keep configuration cache serialization stable.
         rename("LICENSE", licenseFileName)
     }
 
