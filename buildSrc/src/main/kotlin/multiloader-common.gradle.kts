@@ -56,7 +56,33 @@ java {
 }
 
 repositories {
+    maven {
+        name = "MinecraftLibraries"
+        url = uri("https://libraries.minecraft.net")
+    }
+
     mavenCentral()
+
+    exclusiveContent {
+        forRepository {
+            maven {
+                name = "Sponge"
+                url = uri("https://repo.spongepowered.org/repository/maven-public")
+            }
+        }
+        filter { includeGroupAndSubgroups("org.spongepowered") }
+    }
+
+    exclusiveContent {
+        forRepository {
+            maven {
+                name = "Modrinth"
+                url = uri("https://api.modrinth.com/maven")
+            }
+        }
+        filter { includeGroup("maven.modrinth") }
+    }
+}
     exclusiveContent {
         forRepository {
             maven {
