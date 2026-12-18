@@ -10,9 +10,15 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Apply Android Fix Patch
+        run: |
+          git apply --check epsilon-android-fix.patch
+          git apply epsilon-android-fix.patch
 
       - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@v4
