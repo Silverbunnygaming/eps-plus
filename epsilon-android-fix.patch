@@ -1,0 +1,205 @@
+diff --git a/common/src/main/java/com/github/epsilon/graphics/buffer/LuminRingBuffer.java b/common/src/main/java/com/github/epsilon/graphics/buffer/LuminRingBuffer.java
+index abc1004..ed39f61 100644
+--- a/common/src/main/java/com/github/epsilon/graphics/buffer/LuminRingBuffer.java
++++ b/common/src/main/java/com/github/epsilon/graphics/buffer/LuminRingBuffer.java
+@@ -2,7 +2,6 @@ package com.github.epsilon.graphics.buffer;
+ 
+ import com.github.epsilon.graphics.LuminRenderSystem;
+ import com.mojang.blaze3d.buffers.GpuBuffer;
+-import com.mojang.blaze3d.buffers.GpuBufferSlice;
+ import com.mojang.blaze3d.systems.CommandEncoder;
+ import com.mojang.blaze3d.systems.RenderSystem;
+ import org.lwjgl.system.MemoryUtil;
+@@ -32,7 +31,8 @@ public class LuminRingBuffer {
+     private long[] usedFrames;
+     private final List<GpuBuffer> retiredBuffers = new ArrayList<>();
+ 
+-    private GpuBufferSlice.MappedView mappedBuffer;
++    // CPU-side staging memory per ring slot: Android GLES/Vulkan translation layers may not support GPU mapping.
++    private ByteBuffer[] stagingBuffers;
+     private int current;
+     private boolean mapped;
+     private long frameId = Long.MIN_VALUE;
+@@ -46,8 +46,9 @@ public class LuminRingBuffer {
+     public LuminRingBuffer(long size, @GpuBuffer.Usage int usage) {
+         int initialSize = checkedBufferSize(size);
+         this.initialCapacity = initialSize;
+-        this.usage = GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC | usage;
++        this.usage = GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC | usage;
+         this.buffers = new GpuBuffer[BUFFER_COUNT];
++        this.stagingBuffers = new ByteBuffer[BUFFER_COUNT];
+         this.sizes = new int[BUFFER_COUNT];
+         this.usedFrames = new long[BUFFER_COUNT];
+         Arrays.fill(this.usedFrames, Long.MIN_VALUE);
+@@ -82,10 +83,10 @@ public class LuminRingBuffer {
+      * @throws IllegalStateException 当缓冲区尚未映射时抛出
+      */
+     public ByteBuffer getMappedBuffer() {
+-        if (mappedBuffer == null) {
++        if (!mapped || stagingBuffers[current] == null) {
+             throw new IllegalStateException("LuminRingBuffer is not mapped");
+         }
+-        return mappedBuffer.data();
++        return stagingBuffers[current];
+     }
+ 
+     /**
+@@ -112,7 +113,11 @@ public class LuminRingBuffer {
+         if (mapped) return;
+         beginFrameIfNeeded();
+         usedFrames[current] = frameId;
+-        mappedBuffer = getGpuBuffer().map(false, true);
++        if (stagingBuffers[current] == null) {
++            stagingBuffers[current] = MemoryUtil.memAlloc(size());
++        } else {
++            stagingBuffers[current].clear();
++        }
+         mapped = true;
+     }
+ 
+@@ -121,8 +126,13 @@ public class LuminRingBuffer {
+      */
+     public void unmap() {
+         if (!mapped) return;
+-        mappedBuffer.close();
+-        mappedBuffer = null;
++        // Upload CPU-written vertex data to the GPU without mapping GPU memory.
++        // Uploading the complete staging allocation preserves the existing raw-pointer writer API.
++        ByteBuffer upload = stagingBuffers[current].duplicate();
++        upload.clear();
++        RenderSystem.getDevice().createCommandEncoder().writeToBuffer(
++                getGpuBuffer().slice(0, size()), upload
++        );
+         mapped = false;
+     }
+ 
+@@ -142,6 +152,7 @@ public class LuminRingBuffer {
+         }
+         int index = buffers.length;
+         buffers = Arrays.copyOf(buffers, index + 1);
++        stagingBuffers = Arrays.copyOf(stagingBuffers, index + 1);
+         sizes = Arrays.copyOf(sizes, index + 1);
+         usedFrames = Arrays.copyOf(usedFrames, index + 1);
+         buffers[index] = createBuffer(index, sizes[current]);
+@@ -191,6 +202,13 @@ public class LuminRingBuffer {
+         for (GpuBuffer buffer : buffers) {
+             buffer.close();
+         }
++        for (int i = 0; i < stagingBuffers.length; i++) {
++            if (stagingBuffers[i] != null) {
++                MemoryUtil.memFree(stagingBuffers[i]);
++                stagingBuffers[i] = null;
++            }
++        }
++        mapped = false;
+         closeRetiredBuffers();
+     }
+ 
+@@ -203,13 +221,16 @@ public class LuminRingBuffer {
+         ByteBuffer preservedMappedData = null;
+         int preservedBytes = Math.min(oldSize, nextSize);
+         if (mapped && preservedBytes > 0) {
+-            ByteBuffer source = mappedBuffer.data();
+             preservedMappedData = MemoryUtil.memAlloc(preservedBytes);
+-            MemoryUtil.memCopy(MemoryUtil.memAddress(source), MemoryUtil.memAddress(preservedMappedData), preservedBytes);
++            MemoryUtil.memCopy(MemoryUtil.memAddress(stagingBuffers[current]), MemoryUtil.memAddress(preservedMappedData), preservedBytes);
+         }
+ 
++        if (stagingBuffers[current] != null) {
++            MemoryUtil.memFree(stagingBuffers[current]);
++            stagingBuffers[current] = null;
++        }
+         if (mapped) {
+-            unmap();
++            mapped = false;
+         }
+ 
+         GpuBuffer oldBuffer = buffers[current];
+@@ -220,7 +241,7 @@ public class LuminRingBuffer {
+         if (preservedMappedData != null) {
+             try {
+                 tryMap();
+-                MemoryUtil.memCopy(MemoryUtil.memAddress(preservedMappedData), MemoryUtil.memAddress(mappedBuffer.data()), preservedBytes);
++                MemoryUtil.memCopy(MemoryUtil.memAddress(preservedMappedData), MemoryUtil.memAddress(stagingBuffers[current]), preservedBytes);
+             } finally {
+                 MemoryUtil.memFree(preservedMappedData);
+             }
+diff --git a/common/src/main/java/com/github/epsilon/gui/screen/MainMenuScreen.java b/common/src/main/java/com/github/epsilon/gui/screen/MainMenuScreen.java
+index b0acd13..c0b621b 100644
+--- a/common/src/main/java/com/github/epsilon/gui/screen/MainMenuScreen.java
++++ b/common/src/main/java/com/github/epsilon/gui/screen/MainMenuScreen.java
+@@ -141,7 +141,7 @@ public class MainMenuScreen extends Screen {
+     protected void init() {
+         super.init();
+         AssetManager assets = AssetManager.INSTANCE;
+-        boolean columbinaStyle = ClientSetting.INSTANCE.mainMenuStyle.is(ClientSetting.MainMenuStyle.Columbina);
++        boolean columbinaStyle = ClientSetting.INSTANCE.isColumbinaStyleEnabled();
+         if (columbinaStyle && assets.isVideoSupported()) {
+             if (VideoPlayer.isStopped()) {
+                 if (assets.isVideoReady() && assets.isFfmpegReady()) {
+@@ -288,7 +288,7 @@ public class MainMenuScreen extends Screen {
+         backgroundRenderTarget.clear();
+         LuminRenderSystem.setActiveTarget(backgroundRenderTarget);
+ 
+-        if (ClientSetting.INSTANCE.mainMenuStyle.is(ClientSetting.MainMenuStyle.Columbina) && drawColumbinaBackground()) {
++        if (ClientSetting.INSTANCE.isColumbinaStyleEnabled() && drawColumbinaBackground()) {
+             LuminRenderSystem.setActiveTarget(null);
+             graphics.blit(backgroundRenderTarget.getIdentifier(), 0, 0, window.getGuiScaledWidth(), window.getGuiScaledHeight(), 0, 1, 1, 0);
+         } else {
+@@ -320,7 +320,7 @@ public class MainMenuScreen extends Screen {
+         uiRenderTarget.clear();
+         LuminRenderSystem.setActiveTarget(uiRenderTarget);
+ 
+-        if (ClientSetting.INSTANCE.mainMenuStyle.is(ClientSetting.MainMenuStyle.Columbina)) {
++        if (ClientSetting.INSTANCE.isColumbinaStyleEnabled()) {
+             drawColumbinaMenu(LuminRenderSystem.toEpsilonMouseX(mouseX), LuminRenderSystem.toEpsilonMouseY(mouseY));
+         } else {
+             scene.beginFrame();
+@@ -1003,7 +1003,7 @@ public class MainMenuScreen extends Screen {
+             float scale = resolutionScale(width, height);
+             int layoutWidth = Math.round(MENU_REFERENCE_WIDTH * scale);
+             int layoutHeight = Math.round(MENU_REFERENCE_HEIGHT * scale);
+-            boolean columbia = ClientSetting.INSTANCE.mainMenuStyle.is(ClientSetting.MainMenuStyle.Columbina);
++            boolean columbia = ClientSetting.INSTANCE.isColumbinaStyleEnabled();
+             float layoutX = columbia ? width - layoutWidth : (width - layoutWidth) * 0.5f;
+             float layoutY = columbia ? height - layoutHeight : (height - layoutHeight) * 0.5f;
+             for (MenuEntry entry : entries) {
+diff --git a/common/src/main/java/com/github/epsilon/modules/impl/ClientSetting.java b/common/src/main/java/com/github/epsilon/modules/impl/ClientSetting.java
+index 0e27cdd..3ed695d 100644
+--- a/common/src/main/java/com/github/epsilon/modules/impl/ClientSetting.java
++++ b/common/src/main/java/com/github/epsilon/modules/impl/ClientSetting.java
+@@ -19,6 +19,7 @@ import com.github.epsilon.modules.Module;
+ import com.github.epsilon.settings.SettingGroup;
+ import com.github.epsilon.settings.impl.*;
+ import com.github.epsilon.utils.client.PlatformRequirement;
++import com.github.epsilon.utils.client.ClientPlatform;
+ import com.mojang.blaze3d.platform.IconSet;
+ import net.minecraft.SharedConstants;
+ import net.minecraft.client.gui.screens.Screen;
+@@ -175,14 +176,23 @@ public class ClientSetting extends Module {
+ 
+     public final BoolSetting useMainMenu = boolSetting("Use MainMenu", true).group(sgAppearance);
+ 
+-    public final EnumSetting<MainMenuStyle> mainMenuStyle = enumSetting("MainMenu Style", MainMenuStyle.Columbina, useMainMenu::getValue)
+-            .restrictMode(MainMenuStyle.Columbina, PlatformRequirement.WINDOWS_X64_OR_MACOS_ARM64)
++    public final EnumSetting<MainMenuStyle> mainMenuStyle = enumSetting(
++            "MainMenu Style",
++            (ClientPlatform.isWindowsX64() || ClientPlatform.isMacosArm64())
++                    ? MainMenuStyle.Columbina : MainMenuStyle.Classic,
++            useMainMenu::getValue
++    ).restrictMode(MainMenuStyle.Columbina, PlatformRequirement.WINDOWS_X64_OR_MACOS_ARM64)
+             .group(sgAppearance);
+ 
++    /** Returns false for stale/unsupported saved values, falling back to the portable menu renderer. */
++    public boolean isColumbinaStyleEnabled() {
++        return mainMenuStyle.is(MainMenuStyle.Columbina) && mainMenuStyle.isCurrentValueSupported();
++    }
++
+     public final EnumSetting<MainMenuScreen.Background> mainMenuBackground = enumSetting(
+             "MainMenu Background",
+             MainMenuScreen.Background.PLANET,
+-            () -> useMainMenu.getValue() && mainMenuStyle.is(MainMenuStyle.Classic)
++            () -> useMainMenu.getValue() && !isColumbinaStyleEnabled()
+     ).group(sgAppearance);
+ 
+     public final BoolSetting showWelcomeScreen = boolSetting("Show Welcome Screen", true).rootSetting().group(sgAppearance);
